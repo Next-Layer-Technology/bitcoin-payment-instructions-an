@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::vec::Vec;
 
+#[cfg(test)]
 use bitcoin::secp256k1::PublicKey;
 use lightning::blinded_path::message::{DNSResolverContext, MessageContext};
 use lightning::ln::channelmanager::PaymentId;
@@ -100,6 +101,7 @@ where
 	L::Target: Logger,
 {
 	network_graph: N,
+	#[cfg(test)]
 	resolver_nodes: Vec<PublicKey>,
 	resolver: OMNameResolver,
 	next_id: AtomicUsize,
@@ -118,6 +120,7 @@ where
 	pub fn new(network_graph: N) -> Self {
 		Self {
 			network_graph,
+			#[cfg(test)]
 			resolver_nodes: Vec::new(),
 			next_id: AtomicUsize::new(0),
 			// TODO: Swap for `new_without_expiry_validation` when we upgrade to LDK 0.2
@@ -130,16 +133,7 @@ where
 
 	#[cfg(test)]
 	fn new_with_resolver_nodes(network_graph: N, resolver_nodes: Vec<PublicKey>) -> Self {
-		Self {
-			network_graph,
-			resolver_nodes,
-			next_id: AtomicUsize::new(0),
-			// TODO: Swap for `new_without_expiry_validation` when we upgrade to LDK 0.2
-			resolver: OMNameResolver::new(0, 0),
-			pending_resolutions: Mutex::new(HashMap::new()),
-			message_queue: Mutex::new(Vec::new()),
-			pm_event_poker: RwLock::new(None),
-		}
+		Self { resolver_nodes, ..Self::new(network_graph) }
 	}
 
 	/// Sets a callback which is called any time a new resolution begins and a message is available
@@ -148,6 +142,35 @@ where
 	/// [`PeerManager::process_events`]: lightning::ln::peer_handler::PeerManager::process_events
 	pub fn register_post_queue_action(&self, callback: Box<dyn Fn() + Send + Sync>) {
 		*self.pm_event_poker.write().unwrap() = Some(callback);
+	}
+
+	fn discover_dns_resolvers(&self) -> Result<Vec<Destination>, &'static str> {
+		let mut dns_resolvers = Vec::new();
+		for (node_id, node) in self.network_graph.read_only().nodes().unordered_iter() {
+			if let Some(info) = &node.announcement_info {
+				// Sadly, 31 nodes currently squat on the DNS Resolver feature bit
+				// without speaking it.
+				// Its unclear why they're doing so, but none of them currently
+				// also have the onion messaging feature bit set, so here we check
+				// for both.
+				let supports_dns = info.features().supports_dns_resolution();
+				let supports_om = info.features().supports_onion_messages();
+				if supports_dns && supports_om {
+					if let Ok(pubkey) = node_id.as_pubkey() {
+						dns_resolvers.push(Destination::Node(pubkey));
+					}
+				}
+			}
+			if dns_resolvers.len() > 5 {
+				break;
+			}
+		}
+		if dns_resolvers.is_empty() {
+			return Err(
+				"Failed to find any DNS resolving nodes, check your network graph is synced",
+			);
+		}
+		Ok(dns_resolvers)
 	}
 
 	fn init_resolve_hrn<'a>(
@@ -164,36 +187,14 @@ where
 			self.resolver.new_best_block((now.as_secs() / 60) as u32, now.as_secs() as u32);
 		}
 
+		#[cfg(test)]
 		let dns_resolvers = if !self.resolver_nodes.is_empty() {
 			self.resolver_nodes.iter().map(|node| Destination::Node(*node)).collect()
 		} else {
-			let mut dns_resolvers = Vec::new();
-			for (node_id, node) in self.network_graph.read_only().nodes().unordered_iter() {
-				if let Some(info) = &node.announcement_info {
-					// Sadly, 31 nodes currently squat on the DNS Resolver feature bit
-					// without speaking it.
-					// Its unclear why they're doing so, but none of them currently
-					// also have the onion messaging feature bit set, so here we check
-					// for both.
-					let supports_dns = info.features().supports_dns_resolution();
-					let supports_om = info.features().supports_onion_messages();
-					if supports_dns && supports_om {
-						if let Ok(pubkey) = node_id.as_pubkey() {
-							dns_resolvers.push(Destination::Node(pubkey));
-						}
-					}
-				}
-				if dns_resolvers.len() > 5 {
-					break;
-				}
-			}
-			if dns_resolvers.is_empty() {
-				return Err(
-					"Failed to find any DNS resolving nodes, check your network graph is synced",
-				);
-			}
-			dns_resolvers
+			self.discover_dns_resolvers()?
 		};
+		#[cfg(not(test))]
+		let dns_resolvers = self.discover_dns_resolvers()?;
 
 		let counter = self.next_id.fetch_add(1, Ordering::Relaxed) as u64;
 		let mut payment_id = [0; 32];
@@ -316,17 +317,19 @@ mod tests {
 	use std::sync::atomic::AtomicBool;
 
 	use bitcoin::hex::FromHex;
-	use bitcoin::secp256k1::PublicKey;
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
 	use lightning::blinded_path::NodeIdLookUp;
 	use lightning::events::{Event, EventsProvider};
+	use lightning::ln::msgs::UnsignedNodeAnnouncement;
 	use lightning::ln::peer_handler::{
 		ErroringMessageHandler, IgnoringMessageHandler, MessageHandler, PeerManager,
 	};
 	use lightning::onion_message::messenger::{DefaultMessageRouter, OnionMessenger};
-	use lightning::routing::gossip::P2PGossipSync;
+	use lightning::routing::gossip::{NodeAlias, NodeId, P2PGossipSync};
 	use lightning::routing::utxo::UtxoLookup;
 	use lightning::sign::KeysManager;
+	use lightning::types::features::{ChannelFeatures, NodeFeatures};
 	use lightning::util::logger::Record;
 
 	struct TestLogger;
@@ -343,6 +346,86 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn test_dns_om_hrn_resolver_discovers_graph_nodes() {
+		let graph = Arc::new(NetworkGraph::new(Network::Bitcoin, &TestLogger));
+		let resolver = LDKOnionMessageDNSSECHrnResolver::new(Arc::clone(&graph));
+		let poked = Arc::new(AtomicBool::new(false));
+		let poked_ref = Arc::clone(&poked);
+		resolver.register_post_queue_action(Box::new(move || {
+			poked_ref.store(true, Ordering::Relaxed);
+		}));
+
+		let hrn = HumanReadableName::from_encoded("alice@example.com").unwrap();
+		assert!(resolver.init_resolve_hrn(&hrn).is_err());
+		assert!(!poked.load(Ordering::Relaxed));
+
+		let secp = Secp256k1::new();
+		let squatter_pk =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[1; 32]).unwrap());
+		let resolver_pk =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[2; 32]).unwrap());
+		let squatter_id = NodeId::from_pubkey(&squatter_pk);
+		let resolver_id = NodeId::from_pubkey(&resolver_pk);
+
+		graph
+			.add_channel_from_partial_announcement(
+				1,
+				Some(1_000_000),
+				100,
+				ChannelFeatures::empty(),
+				squatter_id,
+				resolver_id,
+			)
+			.unwrap();
+
+		let mut squatter_features = NodeFeatures::empty();
+		squatter_features.set_dns_resolution_optional();
+		graph
+			.update_node_from_unsigned_announcement(&UnsignedNodeAnnouncement {
+				features: squatter_features,
+				timestamp: 100,
+				node_id: squatter_id,
+				rgb: [0; 3],
+				alias: NodeAlias([0; 32]),
+				addresses: Vec::new(),
+				excess_address_data: Vec::new(),
+				excess_data: Vec::new(),
+			})
+			.unwrap();
+
+		// A node advertising only the DNS bit without onion messaging must be ignored.
+		assert!(resolver.init_resolve_hrn(&hrn).is_err());
+
+		let mut resolver_features = NodeFeatures::empty();
+		resolver_features.set_dns_resolution_optional();
+		resolver_features.set_onion_messages_optional();
+		graph
+			.update_node_from_unsigned_announcement(&UnsignedNodeAnnouncement {
+				features: resolver_features,
+				timestamp: 100,
+				node_id: resolver_id,
+				rgb: [0; 3],
+				alias: NodeAlias([0; 32]),
+				addresses: Vec::new(),
+				excess_address_data: Vec::new(),
+				excess_data: Vec::new(),
+			})
+			.unwrap();
+
+		let _recv = resolver.init_resolve_hrn(&hrn).unwrap();
+		assert!(poked.load(Ordering::Relaxed));
+
+		let pending = resolver.release_pending_messages();
+		assert_eq!(pending.len(), 1);
+		match &pending[0].1 {
+			MessageSendInstructions::WithReplyPath { destination, .. } => {
+				assert_eq!(*destination, Destination::Node(resolver_pk));
+			},
+			_ => panic!("Expected WithReplyPath instructions"),
+		}
+	}
+
 	#[tokio::test]
 	async fn test_dns_om_hrn_resolver() {
 		do_test().await;
@@ -350,7 +433,7 @@ mod tests {
 
 	async fn do_test() {
 		// Resolution against the live network can be slow or fail transiently regardless, so
-		// retry a couple of times before giving up. Each attempt syncs a fresh network graph.
+		// retry a couple of times before giving up.
 		for _ in 0..5 {
 			if do_test_attempt().await {
 				return;
@@ -360,130 +443,127 @@ mod tests {
 	}
 
 	async fn do_test_attempt() -> bool {
-		// Set once the attempt is done, however it ends, so that the background loops spawned
-		// below stop hammering the resolver node during any retry.
+		let their_id_hex = "03db10aa09ff04d3568b0621750794063df401e6853c79a21a83e1a3f3b5bfb0c8";
+		let their_id = PublicKey::from_slice(&Vec::<u8>::from_hex(their_id_hex).unwrap()).unwrap();
+		// A transient DNS failure shouldn't panic the test, just fail this attempt.
+		let Ok(mut addrs) = "ldk-ln-node.bitcoin.ninja:9735".to_socket_addrs() else {
+			return false;
+		};
+		let Some(addr) = addrs.next() else { return false };
+
+		let graph = Arc::new(NetworkGraph::new(Network::Bitcoin, &TestLogger));
+		let resolver = Arc::new(LDKOnionMessageDNSSECHrnResolver::new_with_resolver_nodes(
+			Arc::clone(&graph),
+			vec![their_id],
+		));
+		let signer = Arc::new(KeysManager::new(&OsRng.get_secure_random_bytes(), 0, 0, true));
+		let message_router = Arc::new(DefaultMessageRouter::new(Arc::clone(&graph), &OsRng));
+		let messenger = Arc::new(OnionMessenger::new(
+			&OsRng,
+			Arc::clone(&signer),
+			&TestLogger,
+			&NoPeers,
+			message_router,
+			&IgnoringMessageHandler {},
+			&IgnoringMessageHandler {},
+			Arc::clone(&resolver),
+			&IgnoringMessageHandler {},
+		));
+		let no_utxos = None::<&(dyn UtxoLookup + Sync + Send)>;
+		let handlers = MessageHandler {
+			chan_handler: Arc::new(ErroringMessageHandler::new()),
+			route_handler: Arc::new(P2PGossipSync::new(Arc::clone(&graph), no_utxos, &TestLogger)),
+			onion_message_handler: Arc::clone(&messenger),
+			custom_message_handler: &IgnoringMessageHandler {},
+			send_only_message_handler: &IgnoringMessageHandler {},
+		};
+		let rand = OsRng.get_secure_random_bytes();
+		let peer_manager =
+			Arc::new(PeerManager::new(handlers, 0, &rand, &TestLogger, Arc::clone(&signer)));
+
+		let poke_pm = Arc::clone(&peer_manager);
+		resolver.register_post_queue_action(Box::new(move || poke_pm.process_events()));
+
+		// Track all spawned background tasks so they are aborted once this attempt ends, avoiding
+		// leaked loops or lingering connections during any retry.
 		let shutdown = Arc::new(AtomicBool::new(false));
-		let attempt = async {
-			let graph = Arc::new(NetworkGraph::new(Network::Bitcoin, &TestLogger));
-			let their_id_hex = "03db10aa09ff04d3568b0621750794063df401e6853c79a21a83e1a3f3b5bfb0c8";
-			let their_id =
-				PublicKey::from_slice(&Vec::<u8>::from_hex(their_id_hex).unwrap()).unwrap();
-			// A transient DNS failure shouldn't panic the test, just fail this attempt.
-			let Ok(mut addrs) = "ldk-ln-node.bitcoin.ninja:9735".to_socket_addrs() else {
-				return false;
-			};
-			let Some(addr) = addrs.next() else { return false };
+		let tasks = Arc::new(Mutex::new(Vec::new()));
 
-			let resolver = Arc::new(LDKOnionMessageDNSSECHrnResolver::new_with_resolver_nodes(
-				Arc::clone(&graph),
-				vec![their_id],
-			));
-			let signer = Arc::new(KeysManager::new(&OsRng.get_secure_random_bytes(), 0, 0, true));
-			let message_router = Arc::new(DefaultMessageRouter::new(Arc::clone(&graph), &OsRng));
-			let messenger = Arc::new(OnionMessenger::new(
-				&OsRng,
-				Arc::clone(&signer),
-				&TestLogger,
-				&NoPeers,
-				message_router,
-				&IgnoringMessageHandler {},
-				&IgnoringMessageHandler {},
-				Arc::clone(&resolver),
-				&IgnoringMessageHandler {},
-			));
-			let no_utxos = None::<&(dyn UtxoLookup + Sync + Send)>;
-			let handlers = MessageHandler {
-				chan_handler: Arc::new(ErroringMessageHandler::new()),
-				route_handler: Arc::new(P2PGossipSync::new(
-					Arc::clone(&graph),
-					no_utxos,
-					&TestLogger,
-				)),
-				onion_message_handler: Arc::clone(&messenger),
-				custom_message_handler: &IgnoringMessageHandler {},
-				send_only_message_handler: &IgnoringMessageHandler {},
-			};
-			let rand = OsRng.get_secure_random_bytes();
-			let peer_manager =
-				Arc::new(PeerManager::new(handlers, 0, &rand, &TestLogger, Arc::clone(&signer)));
-
-			// Maintain a connection to a static LDK node which we know will do DNS resolutions for us.
-			let connect_pm = Arc::clone(&peer_manager);
-			let connect_shutdown = Arc::clone(&shutdown);
-			tokio::spawn(async move {
-				loop {
-					if connect_shutdown.load(Ordering::Relaxed) {
-						return;
-					}
-					match lightning_net_tokio::connect_outbound(
-						Arc::clone(&connect_pm),
-						their_id,
-						addr,
-					)
-					.await
-					{
-						Some(fut) => {
-							fut.await;
-							tokio::time::sleep(Duration::from_millis(100)).await;
-						},
-						// A failed TCP connection shouldn't kill the reconnect loop.
-						None => tokio::time::sleep(Duration::from_secs(1)).await,
-					}
+		// Maintain a connection to a static LDK node which we know will do DNS resolutions for us.
+		let connect_pm = Arc::clone(&peer_manager);
+		let connect_shutdown = Arc::clone(&shutdown);
+		tasks.lock().unwrap().push(tokio::spawn(async move {
+			loop {
+				if connect_shutdown.load(Ordering::Relaxed) {
+					return;
 				}
-			});
+				match lightning_net_tokio::connect_outbound(Arc::clone(&connect_pm), their_id, addr)
+					.await
+				{
+					Some(fut) => {
+						fut.await;
+						tokio::time::sleep(Duration::from_millis(100)).await;
+					},
+					// A failed TCP connection shouldn't kill the reconnect loop.
+					None => tokio::time::sleep(Duration::from_secs(1)).await,
+				}
+			}
+		}));
 
-			// Connect to any node the onion messenger needs a connection to in order to send its
-			// queries.
-			let events_messenger = Arc::clone(&messenger);
-			let events_pm = Arc::clone(&peer_manager);
-			let events_shutdown = Arc::clone(&shutdown);
-			tokio::spawn(async move {
-				loop {
-					if events_shutdown.load(Ordering::Relaxed) {
-						return;
-					}
-					events_messenger.process_pending_events(&|event| {
-						if let Event::ConnectionNeeded { node_id, addresses } = event {
-							// Skip nodes whose addresses we can't resolve rather than panicking;
-							// the attempt will fail via its timeouts if none are reachable.
-							let resolved = match addresses.into_iter().next() {
-								Some(addr) => {
-									addr.to_socket_addrs().ok().and_then(|mut addrs| addrs.next())
-								},
-								None => {
-									assert_eq!(node_id, their_id);
-									Some(addr)
-								},
-							};
-							let Some(addr) = resolved else { return Ok(()) };
-							let connect_pm = Arc::clone(&events_pm);
-							tokio::spawn(async move {
+		// Connect to any node the onion messenger needs a connection to in order to send its
+		// queries.
+		let events_messenger = Arc::clone(&messenger);
+		let events_pm = Arc::clone(&peer_manager);
+		let events_shutdown = Arc::clone(&shutdown);
+		let event_tasks = Arc::clone(&tasks);
+		tasks.lock().unwrap().push(tokio::spawn(async move {
+			loop {
+				if events_shutdown.load(Ordering::Relaxed) {
+					return;
+				}
+				events_messenger.process_pending_events(&|event| {
+					if let Event::ConnectionNeeded { node_id, addresses } = event {
+						// Try each advertised address before giving up; fall back to our known
+						// address for `their_id` if no address could be resolved.
+						let resolved = addresses
+							.into_iter()
+							.find_map(|addr| {
+								addr.to_socket_addrs().ok().and_then(|mut addrs| addrs.next())
+							})
+							.or_else(|| (node_id == their_id).then_some(addr));
+						let Some(addr) = resolved else { return Ok(()) };
+						let connect_pm = Arc::clone(&events_pm);
+						let mut guard = event_tasks.lock().unwrap();
+						if !events_shutdown.load(Ordering::Relaxed) {
+							guard.push(tokio::spawn(async move {
 								if let Some(fut) =
 									lightning_net_tokio::connect_outbound(connect_pm, node_id, addr)
 										.await
 								{
 									fut.await;
 								}
-							});
+							}));
 						}
-						Ok(())
-					});
-					tokio::time::sleep(Duration::from_millis(10)).await;
-				}
-			});
-
-			let pm_reference = Arc::clone(&peer_manager);
-			let poller_shutdown = Arc::clone(&shutdown);
-			tokio::spawn(async move {
-				loop {
-					if poller_shutdown.load(Ordering::Relaxed) {
-						return;
 					}
-					pm_reference.process_events();
-					tokio::time::sleep(Duration::from_micros(10)).await;
-				}
-			});
+					Ok(())
+				});
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		}));
 
+		let pm_reference = Arc::clone(&peer_manager);
+		let poller_shutdown = Arc::clone(&shutdown);
+		tasks.lock().unwrap().push(tokio::spawn(async move {
+			loop {
+				if poller_shutdown.load(Ordering::Relaxed) {
+					return;
+				}
+				pm_reference.process_events();
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+		}));
+
+		let attempt = async {
 			let parsed = tokio::time::timeout(
 				Duration::from_secs(30),
 				PaymentInstructions::parse(
@@ -533,10 +613,17 @@ mod tests {
 			}
 			true
 		};
-		// Bound the whole attempt so that a stuck connection or graph sync can't hang the test
-		// forever.
-		let res = tokio::time::timeout(Duration::from_secs(2 * 60), attempt).await.unwrap_or(false);
-		shutdown.store(true, Ordering::Relaxed);
+		// Bound the whole attempt so a stalled resolution can't hang the test forever.
+		let res = tokio::time::timeout(Duration::from_secs(45), attempt).await.unwrap_or(false);
+		let handles = {
+			let mut guard = tasks.lock().unwrap();
+			shutdown.store(true, Ordering::Relaxed);
+			std::mem::take(&mut *guard)
+		};
+		for handle in handles {
+			handle.abort();
+		}
+		peer_manager.disconnect_all_peers();
 		res
 	}
 }
