@@ -16,7 +16,8 @@ stdin_fuzz = []
 
 [dependencies]
 bitcoin = { version = "0.32", default-features = false, features = ["std"] }
-lightning-invoice = { version = "0.34", default-features = false }
+#lightning-invoice = { version = "0.34", default-features = false }
+lightning-invoice = { git = "https://github.com/Next-Layer-Technology/rust-lightning-an", rev = "73a953aaba78a7bad9c0f2699b18d40ab4bf0d28", default-features = false }
 bitcoin-payment-instructions = { path = "../", default-features = false }
 
 afl = { version = "0.12", optional = true }
